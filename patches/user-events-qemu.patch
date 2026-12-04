@@ -1,0 +1,17 @@
+diff --git a/android/android-emu/android/skin/user-events-qemu.c b/android/android-emu/android/skin/user-events-qemu.c
+--- a/android/android-emu/android/skin/user-events-qemu.c
++++ b/android/android-emu/android/skin/user-events-qemu.c
+@@ -210,6 +210,13 @@ void user_event_dispatch(SkinEvent* ev) {
+ 	case kEventMouseMotion:
+ 	case kEventMouseButtonDown:
+ 	case kEventMouseButtonUp:
++		/* Force relative mouse event path when relative movement is provided */
++		if (ev->u.mouse.x_rel != 0 || ev->u.mouse.y_rel != 0) {
++			user_event_mouse(ev->u.mouse.x_rel, ev->u.mouse.y_rel, 0, ev->u.mouse.button);
++			break;
++		}
++
++		/* Fallback to standard trackball / pointer routing */
+ 		if (skin_layout_has_trackball(skin_layout_get_current())) {
+ 			user_event_mouse(ev->u.mouse.x, ev->u.mouse.y, 0, ev->u.mouse.button);
+ 		} else {

@@ -1,0 +1,184 @@
+diff --git a/android/android-emu/android/skin/qt/emulator-qt-window.h b/android/android-emu/android/skin/qt/emulator-qt-window.h
+--- a/android/android-emu/android/skin/qt/emulator-qt-window.h
++++ b/android/android-emu/android/skin/qt/emulator-qt-window.h
+@@ -25,6 +25,8 @@
+ #include <QMainWindow>
+ #include <QMouseEvent>
+ #include <QKeyEvent>
++#include <QEvent>
++#include <QUdpSocket>
+ #include "android/skin/event.h"
+ 
+ class EmulatorQtWindow : public QMainWindow {
+@@ -40,6 +42,13 @@ public:
+ 	void showWindow();
+ 	void hideWindow();
+ 	void toggleMouseGrab(bool grab);
++	bool isMouseGrabbed() const { return mMouseGrabbed; }
++
++protected:
++	void mousePressEvent(QMouseEvent* event) override;
++	void mouseReleaseEvent(QMouseEvent* event) override;
++	void mouseMoveEvent(QMouseEvent* event) override;
++	void changeEvent(QEvent* event) override;
+ 
+ private slots:
+ 	void slotToolWindowVisibilityChanged(bool visible);
++	void onGrabSocketDataReceived();
+ 
+ private:
+ 	void setupGrabSocket();
++	void handleRawMouseEvent(SkinEventType type, QMouseEvent* event);
++	void updateFpsLimitOnStateChange();
++
++	bool mMouseGrabbed = false;
++	QUdpSocket* mGrabSocket = nullptr;
++	QWidget* container = nullptr;
++
++	int mTargetFps = 60;
++	int mBackgroundFps = 15;
++	bool mThrottled = false;
+ };
+diff --git a/android/android-emu/android/skin/qt/emulator-qt-window.cpp b/android/android-emu/android/skin/qt/emulator-qt-window.cpp
+--- a/android/android-emu/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-emu/android/skin/qt/emulator-qt-window.cpp
+@@ -102,6 +102,19 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+ 	setupUi(this);
+ 	initUi();
+ 
++	if (container) {
++		container->setMouseTracking(true);
++	}
++	setupGrabSocket();
++
++	const char* targetFpsEnv = getenv("HORIZON_TARGET_FPS");
++	if (targetFpsEnv) {
++		mTargetFps = atoi(targetFpsEnv);
++	}
++	const char* bgFpsEnv = getenv("HORIZON_BG_FPS");
++	if (bgFpsEnv) {
++		mBackgroundFps = atoi(bgFpsEnv);
++	}
+ }
+ 
+ EmulatorQtWindow::~EmulatorQtWindow() {
++	if (mGrabSocket) {
++		mGrabSocket->close();
++	}
+ }
+ 
++void EmulatorQtWindow::setupGrabSocket() {
++	mGrabSocket = new QUdpSocket(this);
++	if (mGrabSocket->bind(QHostAddress::LocalHost, 29999)) {
++		connect(mGrabSocket, &QUdpSocket::readyRead, this, &EmulatorQtWindow::onGrabSocketDataReceived);
++	}
++}
++
++void EmulatorQtWindow::onGrabSocketDataReceived() {
++	while (mGrabSocket && mGrabSocket->hasPendingDatagrams()) {
++		QByteArray datagram;
++		datagram.resize(int(mGrabSocket->pendingDatagramSize()));
++		mGrabSocket->readDatagram(datagram.data(), datagram.size());
++		if (!datagram.isEmpty()) {
++			const char command = datagram.at(0);
++			toggleMouseGrab(command == 1);
++		}
++	}
++}
++
++void EmulatorQtWindow::toggleMouseGrab(bool grab) {
++	mMouseGrabbed = grab;
++	if (!container) {
++		return;
++	}
++	if (mMouseGrabbed) {
++		this->setCursor(Qt::BlankCursor);
++		this->grabMouse();
++		QPoint center = container->mapToGlobal(container->rect().center());
++		QCursor::setPos(center);
++	} else {
++		this->releaseMouse();
++		this->unsetCursor();
++	}
++}
++
++void EmulatorQtWindow::changeEvent(QEvent* event) {
++	if (event->type() == QEvent::WindowStateChange || event->type() == QEvent::ActivationChange) {
++		updateFpsLimitOnStateChange();
++	}
++	QMainWindow::changeEvent(event);
++}
++
++void EmulatorQtWindow::updateFpsLimitOnStateChange() {
++	bool minimized = (windowState() & Qt::WindowMinimized);
++	bool active = isActiveWindow();
++	mThrottled = minimized || !active;
++
++	int effectiveFps = mThrottled ? mBackgroundFps : mTargetFps;
++	setUpdatesEnabled(!minimized);
++	// Propagate frame pacing throttle to emulator render loop
++	setCustomFrameRate(effectiveFps);
++}
++
++void EmulatorQtWindow::mousePressEvent(QMouseEvent* event) {
++	if (mMouseGrabbed) {
++		handleRawMouseEvent(kEventMouseButtonDown, event);
++		event->accept();
++		return;
++	}
++	QMainWindow::mousePressEvent(event);
++}
++
++void EmulatorQtWindow::mouseReleaseEvent(QMouseEvent* event) {
++	if (mMouseGrabbed) {
++		handleRawMouseEvent(kEventMouseButtonUp, event);
++		event->accept();
++		return;
++	}
++	QMainWindow::mouseReleaseEvent(event);
++}
++
++void EmulatorQtWindow::mouseMoveEvent(QMouseEvent* event) {
++	if (mMouseGrabbed) {
++		handleRawMouseEvent(kEventMouseMotion, event);
++		event->accept();
++		return;
++	}
++	QMainWindow::mouseMoveEvent(event);
++}
++
++void EmulatorQtWindow::handleRawMouseEvent(SkinEventType type, QMouseEvent* event) {
++	if (!mMouseGrabbed || !container) {
++		return;
++	}
++
++	QPoint center = container->mapToGlobal(container->rect().center());
++	QPoint current = event->globalPos();
++	int dx = current.x() - center.x();
++	int dy = current.y() - center.y();
++
++	if (type == kEventMouseMotion && dx == 0 && dy == 0) {
++		return;
++	}
++
++	int buttonsState = 0;
++	Qt::MouseButtons btns = event->buttons();
++	if (btns & Qt::LeftButton)   buttonsState |= 1;
++	if (btns & Qt::RightButton)  buttonsState |= 2;
++	if (btns & Qt::MiddleButton) buttonsState |= 4;
++
++	SkinEvent* skin_event = createSkinEvent(kEventMouseMotion);
++	if (skin_event) {
++		skin_event->u.mouse.x = dx;
++		skin_event->u.mouse.y = dy;
++		skin_event->u.mouse.x_rel = dx;
++		skin_event->u.mouse.y_rel = dy;
++		skin_event->u.mouse.button = buttonsState;
++		skin_event->u.mouse.skip_sync = false;
++		queueSkinEvent(skin_event);
++	}
++
++	if (dx != 0 || dy != 0) {
++		QCursor::setPos(center);
++	}
++}

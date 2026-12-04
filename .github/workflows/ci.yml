@@ -1,0 +1,86 @@
+name: Build Patched Emulator and Client Image
+
+on:
+	workflow_dispatch:
+	push:
+		branches:
+			- main
+
+jobs:
+	build-hook:
+		name: Build Native Horizon Hook (.so)
+		runs-on: ubuntu-latest
+		steps:
+			- name: Checkout Repository
+				uses: actions/checkout@v4
+
+			- name: Set up Android NDK
+				uses: nttld/setup-ndk@v1
+				with:
+					ndk-version: r25c
+
+			- name: Compile Hook for ARM64 and x86_64
+				run: |
+					mkdir -p build_hook/arm64-v8a build_hook/x86_64
+					$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++ \
+						-shared -fPIC -O3 \
+						android/hooks/HorizonMouseGrabHook.cpp \
+						-o build_hook/arm64-v8a/libhorizon_grab.so -llog
+					$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android30-clang++ \
+						-shared -fPIC -O3 \
+						android/hooks/HorizonMouseGrabHook.cpp \
+						-o build_hook/x86_64/libhorizon_grab.so -llog
+
+			- name: Upload Hook Artifacts
+				uses: actions/upload-artifact@v4
+				with:
+					name: horizon-grab-hooks
+					path: build_hook/
+
+	build-emulator-windows:
+		name: Cross-compile Patched Emulator for Windows
+		runs-on: ubuntu-latest
+		steps:
+			- name: Maximize Build Space
+				run: |
+					sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+					sudo apt-get clean
+
+			- name: Checkout Repository
+				uses: actions/checkout@v4
+
+			- name: Install Build Prerequisites
+				run: |
+					sudo apt-get update
+					sudo apt-get install -y git python3 python3-pip curl ninja-build ccache
+
+			- name: Install Repo Tool
+				run: |
+					mkdir -p ~/bin
+					curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+					chmod a+x ~/bin/repo
+					echo "$HOME/bin" >> $GITHUB_PATH
+
+			- name: Initialize and Sync AOSP Emulator Manifest
+				run: |
+					mkdir -p ~/emu-build && cd ~/emu-build
+					repo init -u https://android.googlesource.com/platform/manifest -b emu-master-dev --depth=1
+					repo sync -c -j$(nproc) external/qemu
+
+			- name: Apply Mouse Grab and UI Patches
+				run: |
+					cd ~/emu-build/external/qemu
+					git apply $GITHUB_WORKSPACE/patches/emulator-qt-window.patch
+					git apply $GITHUB_WORKSPACE/patches/tool-window.patch
+					git apply $GITHUB_WORKSPACE/patches/user-events-qemu.patch
+
+			- name: Cross-compile Windows x86_64 Emulator
+				run: |
+					cd ~/emu-build/external/qemu
+					python3 android/build/python/cmake.py --target windows --out $GITHUB_WORKSPACE/dist_emulator
+
+			- name: Upload Patched Windows Emulator
+				uses: actions/upload-artifact@v4
+				with:
+					name: patched-emulator-windows
+					path: dist_emulator/

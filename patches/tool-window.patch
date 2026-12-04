@@ -1,0 +1,12 @@
+diff --git a/android/android-emu/android/skin/qt/tool-window.cpp b/android/android-emu/android/skin/qt/tool-window.cpp
+--- a/android/android-emu/android/skin/qt/tool-window.cpp
++++ b/android/android-emu/android/skin/qt/tool-window.cpp
+@@ -52,6 +52,8 @@ ToolWindow::ToolWindow(QWidget* parent)
+ }
+ 
+ void ToolWindow::show() {
++	// Suppress emulator side toolbar completely for clean gaming experience
++	return;
+ }
+ 
+ void ToolWindow::hide() {
